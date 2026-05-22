@@ -80,8 +80,8 @@ def parse_args():
     parser.add_argument("--lora_rank", type=int, default=4,
                         help="Rank for LoRA adaptation.")
     parser.add_argument("--lora_type", type=str, default="lora_nsp",
-                        choices=["lora_sgp", "lora_nsp"],
-                        help="Type of LoRA adaptation.")
+                        choices=["lora_sgp", "lora_nsp", "lora_vanilla"],
+                        help="Type of LoRA adaptation. lora_nsp=hard NSP, lora_sgp=soft SGP, lora_vanilla=no projection")
     parser.add_argument("--nsp_eps", type=float, default=0.05,
                         help="Epsilon parameter for NSP.")
     parser.add_argument("--nsp_weight", type=float, default=0.02,
@@ -111,7 +111,10 @@ def parse_args():
                         help="Weight for LR-RGDA classifier in ensemble.")
     parser.add_argument("--temperature", type=float, default=1.0,
                         help="Temperature for zero-shot classifier.")
-
+    # 敏感性分析参数
+    parser.add_argument("--alpha_sensitivity", action='store_true',default=False,
+                        help="If enabled, perform sensitivity analysis across multiple alpha values.")
+    
     # LR-RGDA 构建参数
     parser.add_argument("--rgda_rank", type=int, default=32,
                         help="Rank for LR-RGDA low-rank decomposition.")
@@ -141,7 +144,26 @@ def main(args):
     reference_loader = load_reference_dataset(args, trainer.model_pretrain,
                                               processor, args.device)
 
-    # ========== 2. 增量学习循环 ==========
+    # ========== 2. 构建全局偏移和全局 ZS 分类器（对标 LADA） ==========
+    # 预计算所有数据集的类名和标签偏移，用于评估未见任务时的 ZS 预测
+    K = len(args.dataset_sequence)
+    all_dataset_names = [d[0] for d in args.dataset_sequence]
+    global_class_names = []
+    global_offset = {}
+    offset_cursor = 0
+    for task_datasets in args.dataset_sequence:
+        for d_name in task_datasets:
+            _, _, _, c_names = get_xtail_trainloader(
+                root=args.root, dataset_name=d_name,
+                transform_train=None, transform_test=None,
+                num_shots=args.num_shots, batch_size=args.batch_size
+            )
+            global_class_names.extend(c_names)
+        global_offset[d_name] = offset_cursor
+        offset_cursor += len(c_names)
+    global_zs_classifier = get_zeroshot_classifier(model, processor, global_class_names, args.device)
+
+    # ========== 3. 增量学习循环 ==========
     history_class_names = []  # 记录所有已学类名列表的列表
     global_stats_dict = {}
 
@@ -176,9 +198,11 @@ def main(args):
         model = trainer.train(merged_loader, task_class_names, reference_loader)
 
         # --- 2c. 零空间投影 (NSP) 抗遗忘 ---
-        print("\n=== Applying Null-Space Projection (NSP) ===")
-        covariances = trainer.extract_layer_covariances(cov_loader)
-        trainer.update_covariance_history(covariances)
+        # vanilla LoRA 无投影机制，跳过协方差提取
+        if args.lora_type != "lora_vanilla":
+            print("\n=== Applying Null-Space Projection (NSP) ===")
+            covariances = trainer.extract_layer_covariances(cov_loader)
+            trainer.update_covariance_history(covariances)
         trainer.finalize_task_for_incremental()
 
         # --- 2d. 提取特征并构建统计字典 ---
@@ -224,24 +248,36 @@ def main(args):
         zeroshot_classifier = get_zeroshot_classifier(model, processor,
                                                       flat_class_names, args.device)
 
-        # --- 2f. 评估所有已学任务 ---
-        print("\n=== Evaluating Task ===")
+        # --- 2f. 评估所有任务（对标 LADA） ---
+        # 已见任务：ZS + RGDA + Ensemble；未见任务：仅全局 ZS
+        print("\n=== Evaluating All Tasks (LADA Protocol) ===")
         step_accs_zs, step_accs_rgda, step_accs_ens = [], [], []
 
-        eval_label_offset = 0
-        for j in range(i + 1):
-            eval_datasets = args.dataset_sequence[j]
-            d_name = eval_datasets[0]  # 每个 Task 只有一个数据集
+        seen_offset = 0
+        for j, task_datasets in enumerate(args.dataset_sequence):
+            d_name = task_datasets[0]
 
-            zs_acc, rgda_acc, ens_acc, c_len, _ = evaluate_dataset(
-                args, d_name, model, zeroshot_classifier, lr_rgda_classifier,
-                current_num_classes, eval_label_offset
-            )
-            eval_label_offset += c_len
+            if j <= i:
+                # 已见任务：正常 ZS + RGDA + Ensemble（current_num_classes 只覆盖已见类）
+                zs_acc, rgda_acc, ens_acc, c_len, _ = evaluate_dataset(
+                    args, d_name, model, zeroshot_classifier, lr_rgda_classifier,
+                    current_num_classes, seen_offset
+                )
+                seen_offset += c_len
+                tag = "ID"
+            else:
+                # 未见任务：仅全局 ZS 预测（RGDA 不覆盖这些类）
+                zs_acc, rgda_acc, ens_acc, c_len, _ = evaluate_dataset(
+                    args, d_name, model, global_zs_classifier, lr_rgda_classifier,
+                    current_num_classes, global_offset[d_name]
+                )
+                # 未见任务的 RGDA 和 Ensemble 等价于 ZS，统一设为 ZS 值以避免误导
+                rgda_acc = zs_acc
+                ens_acc = zs_acc
+                tag = "OOD"
 
-            print(f"[Tested on Task {j+1}: {d_name:<10s}] -> "
-                  f"Zero-shot: {zs_acc:5.1f}% | LR-RGDA: {rgda_acc:5.1f}% | "
-                  f"Ensemble: {ens_acc:5.1f}%")
+            print(f"[Step {i+1} | {tag}] {d_name:<12s} -> "
+                  f"ZS: {zs_acc:5.1f}% | RGDA: {rgda_acc:5.1f}% | Ensemble: {ens_acc:5.1f}%")
 
             step_accs_zs.append(zs_acc)
             step_accs_rgda.append(rgda_acc)
@@ -263,7 +299,7 @@ def main(args):
     print_paper_metrics(acc_matrix_rgda, "LR-RGDA Only", task_names)
     print_paper_metrics(acc_matrix_ens, f"Ours Ensemble (alpha={args.alpha})", task_names)
 
-    # ========== 4. 保存结果 JSON ==========
+    # ========== 3a. 初始化 save_results（必须在 alpha_sensitivity 块之前） ==========
     save_results = {
         "mode": "Incremental Learning",
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -276,16 +312,63 @@ def main(args):
         }
     }
 
+    # ========== 3b. 增量学习模式下的 Alpha 敏感性分析 ==========
+    if args.alpha_sensitivity:
+        logging.info("\n=== Starting Alpha Sweep (Post-Incremental) ===")
+
+        # 1. 构造一个包含所有学过数据集特征的矩阵
+        all_test_features, all_test_labels = [],[]
+        eval_offset = 0
+        for task_idx in range(len(args.dataset_sequence)):
+            d_name = args.dataset_sequence[task_idx][0]
+            _, test_transform = get_transforms(d_name)
+            _, te_loader, _, c_names = get_xtail_trainloader(
+                root=args.root, dataset_name=d_name,
+                transform_train=None, transform_test=test_transform,
+                num_shots=args.num_shots, batch_size=args.batch_size
+            )
+            features, labels = extract_features(model, te_loader, args.device)
+            features = features / features.norm(dim=-1, keepdim=True)
+            all_test_features.append(features)
+            all_test_labels.append(labels + eval_offset)
+            eval_offset += len(c_names)
+
+        all_features = torch.cat(all_test_features).to(args.device)
+        all_labels = torch.cat(all_test_labels).to(args.device)
+
+        # 2. Sweep 逻辑
+        alphas = torch.linspace(0.0, 1.0, 21).tolist()
+        results =[]
+        with torch.no_grad():
+            zs_logits = all_features @ zeroshot_classifier
+            zs_logits_norm = zs_logits - zs_logits.max(dim=-1, keepdim=True).values
+            rgda_logits = lr_rgda_classifier.forward(all_features)
+            rgda_logits_norm = rgda_logits - rgda_logits.max(dim=-1, keepdim=True).values
+
+            for a in alphas:
+                ens_logits = zs_logits_norm * (1 - a)
+                ens_logits[:, :current_num_classes] += a * rgda_logits_norm
+                acc = ens_logits.argmax(dim=1).eq(all_labels).float().mean().item() * 100
+                results.append(acc)
+                print(f"Alpha {a:.2f} -> Accuracy: {acc:.2f}%")
+
+        save_results["alpha_sensitivity"] = {
+            "alphas": alphas,
+            "accs": results
+        }
+
+    # ========== 4. 保存结果 JSON ==========
     save_dir = "experiments"
     os.makedirs(save_dir, exist_ok=True)
     file_name = f"incremental_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     save_path = os.path.join(save_dir, file_name)
 
-    with open(save_path, 'w', encoding='utf-8') as f:
-        json.dump(save_results, f, indent=4, ensure_ascii=False)
-
-    logging.info(f"\n增量学习结果已保存至: {save_path}")
-
+    try:
+        with open(save_path, 'w', encoding='utf-8') as f:
+            json.dump(save_results, f, indent=4, ensure_ascii=False)
+        logging.info(f"\n🚀 增量学习结果已自动保存至: {save_path}")
+    except Exception as e:
+        logging.error(f"❌ JSON 保存失败: {e}")
 
 if __name__ == "__main__":
     command_line_args = parse_args()

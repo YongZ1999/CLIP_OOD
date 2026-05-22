@@ -117,7 +117,8 @@ def evaluate_dataset(args, d_name, model, zeroshot_classifier, lr_rgda_classifie
 def batch_evaluate_datasets(
     dataset_names, model, processor, zeroshot_classifier, lr_rgda_classifier,
     num_id_classes, args=None, root=None, num_shots=16, batch_size=32, device='cuda',
-    alpha=0.5, alpha_sensitivity=False, n_alpha_samples=21
+    alpha=0.5, alpha_sensitivity=False, n_alpha_samples=21,
+    offset_map=None # <--- [新增参数] 接收外部传进来的真实标签偏移字典
 ):
     """
     批处理评估：先收集所有数据集的 feature 和 label 拼到一起，再统一评估。
@@ -159,8 +160,7 @@ def batch_evaluate_datasets(
 
     # 收集所有数据集的 features 和 labels
     all_features, all_labels = [], []
-    per_dataset = {}
-    offset = 0
+    offset_fallback = 0
 
     for d_name in dataset_names:
         _, test_transform = get_transforms(d_name)
@@ -172,9 +172,15 @@ def batch_evaluate_datasets(
         features, labels = extract_features(model, te_loader, device)
         features = features / features.norm(dim=-1, keepdim=True)
 
+        # [修复逻辑] 如果外部传了准确的 offset_map，就用它；否则用默认的累加
+        if offset_map is not None and d_name in offset_map:
+            actual_offset = offset_map[d_name]
+        else:
+            actual_offset = offset_fallback
+
         all_features.append(features)
-        all_labels.append(labels + offset)
-        offset += len(c_names)
+        all_labels.append(labels + actual_offset) # 使用正确的偏移量拼接标签
+        offset_fallback += len(c_names)
 
     all_features = torch.cat(all_features).to(device)
     all_labels = torch.cat(all_labels).to(device)
@@ -203,8 +209,8 @@ def batch_evaluate_datasets(
         if alpha_sensitivity:
             sensitivity = []
             for a in torch.linspace(0, 1.0, n_alpha_samples):
-                ens_logits = zs_logits_norm * (1 - a)
-                ens_logits[:, :num_id_classes] += a * rgda_logits_norm
+                ens_logits = zs_logits_norm * (1 - a.item())
+                ens_logits[:, :num_id_classes] += a.item() * rgda_logits_norm
                 ens_preds = ens_logits.argmax(dim=1)
                 acc = ens_preds.eq(all_labels).float().mean().item() * 100
                 sensitivity.append((round(a.item(), 3), round(acc, 2)))
@@ -242,19 +248,30 @@ def get_full_stats(matrix):
             "last_total_avg": sum(data_row) / len(data_row)
         }
     else:
-        # 增量学习：多行矩阵
-        trans = [matrix[k][k] for k in range(num_rows)]
-        lasts = matrix[-1]
-        avgs = [sum(matrix[i][j] for i in range(j, num_rows)) / (num_rows - j)
-                for j in range(num_rows)]
+        # 增量学习：K 行 × K 列满矩阵（每个 step 对所有 K 个任务评估）
+        K = len(matrix)
+        # Transfer_k: 训练任务 k 之前对该任务的平均准确率 (LADA Eq.12)
+        # k=0 无 Transfer（第一个任务没有"未来预测"）
+        trans = []
+        for k in range(K):
+            if k == 0:
+                trans.append(None)  # 第一任务无 Transfer
+            else:
+                col_vals = [matrix[j][k] for j in range(k)]
+                trans.append(sum(col_vals) / len(col_vals))
+        trans_avg = sum(v for v in trans if v is not None) / (K - 1)
+
+        lasts = matrix[-1]  # 最后一行
+        avgs = [sum(matrix[j][k] for j in range(K)) / K for k in range(K)]  # 每列均值
+
         return {
             "raw_matrix": matrix,
             "transfer": trans,
-            "transfer_total_avg": sum(trans) / num_rows,
+            "transfer_total_avg": trans_avg,
             "average_per_task": avgs,
-            "average_total_avg": sum(avgs) / num_rows,
+            "average_total_avg": sum(avgs) / K,
             "last": lasts,
-            "last_total_avg": sum(lasts) / num_rows
+            "last_total_avg": sum(lasts) / K
         }
 
 
@@ -270,7 +287,7 @@ def print_paper_metrics(matrix, name, headers):
     print(f"指标类型   | " + header_str + " | [平均总分]")
     print("-" * 110)
 
-    print(f"Transfer  | " + " | ".join([f"{x:8.1f}" for x in stats['transfer']])
+    print(f"Transfer  | " + " | ".join([f"{'   —   ':>8}" if x is None else f"{x:8.1f}" for x in stats['transfer']])
           + f" | [{stats['transfer_total_avg']:.1f}]")
     print(f"Average   | " + " | ".join([f"{x:8.1f}" for x in stats['average_per_task']])
           + f" | [{stats['average_total_avg']:.1f}]")

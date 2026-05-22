@@ -53,13 +53,13 @@ class LoRANSPTrainer:
         self.covariance_history = covariance_history or {}
         self.cov_momentum = getattr(args, 'cov_momentum', 0.9)
         
-        # 如果提供了历史协方差，立即更新投影矩阵
-        if self.covariance_history:
-            # [修改点: print 改为 logging.info，下同]
+        # 如果提供了历史协方差，立即更新投影矩阵（vanilla LoRA 跳过）
+        if self.covariance_history and hasattr(self.model.vision_model, 'update_projection_matrices'):
             logging.info(f"Loading covariance history with {len(self.covariance_history)} layers")
             self.model.vision_model.update_projection_matrices(self.covariance_history)
     
     def encode_text(self, text):
+        # processor 处理完后返回的是一个字典
         text_inputs = self.processor(text=text, return_tensors="pt", padding=True, truncation=True)
         text_inputs = {k: v.to(self.device) for k, v in text_inputs.items()}
         return self.model.get_text_features(**text_inputs)
@@ -67,6 +67,7 @@ class LoRANSPTrainer:
     def encode_image(self, img):
         return self.model.get_image_features(img)
     
+    # 构造zs分类器(矩阵)
     def zeroshot_classifier(self, classnames, templates):
         zeroshot_weights =[]
         with torch.no_grad():
@@ -78,6 +79,7 @@ class LoRANSPTrainer:
                 class_embedding = class_embeddings.mean(dim=0)
                 class_embedding /= class_embedding.norm()
                 zeroshot_weights.append(class_embedding)
+                # stack的意思是“堆叠”。它会创建一个新的维度，把列表里的张量排进去,形成一个[512,len(classnames)]矩阵
         return torch.stack(zeroshot_weights, dim=1).to(self.device)
     
     def get_optimizer(self, params, lr, weight_decay, iterations):
@@ -134,6 +136,7 @@ class LoRANSPTrainer:
                     # [修改点] 强制转为 float32 避开溢出，并处理 Transformer 3D 输入
                     batch_feats = batch_feats.to(torch.float32)
                     if batch_feats.dim() == 3:
+                        # reshape的第一个-1是自动填充的规则
                         batch_feats = batch_feats.reshape(-1, batch_feats.shape[-1])
                     
                     # 在内存中计算当前 Batch 的矩阵平方和 (X^T * X)
@@ -178,7 +181,7 @@ class LoRANSPTrainer:
     
     def update_covariance_history(self, new_covariances: Dict[str, torch.Tensor]):
         """
-        使用滑动平均更新协方差历史，并更新投影矩阵
+        使用滑动平均更新协方差历史，并更新投影矩阵，协方差只会在同一层的不同任务之间进行滑动平均
         
         Args:
             new_covariances: 新提取的协方差字典
@@ -203,10 +206,13 @@ class LoRANSPTrainer:
         logging.info(f"  - Updated {len(updated_layers)} layers with sliding average")
         logging.info(f"  - Added {len(new_layers)} new layers")
         
-        # 更新投影矩阵
-        logging.info("=== Updating Projection Matrices ===")
-        self.model.vision_model.update_projection_matrices(self.covariance_history)
-        logging.info("✓ Projection matrices updated")
+        # 更新投影矩阵（vanilla LoRA 无投影，跳过）
+        if hasattr(self.model.vision_model, 'update_projection_matrices'):
+            logging.info("=== Updating Projection Matrices ===")
+            self.model.vision_model.update_projection_matrices(self.covariance_history)
+            logging.info("✓ Projection matrices updated")
+        else:
+            logging.info("=== Skipping Projection (vanilla LoRA) ===")
         
         # [修改点] 更新完投影后清理缓存
         torch.cuda.empty_cache()

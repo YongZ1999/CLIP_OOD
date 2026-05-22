@@ -80,8 +80,8 @@ def parse_args():
     parser.add_argument("--lora_rank", type=int, default=4,
                         help="Rank for LoRA adaptation.")
     parser.add_argument("--lora_type", type=str, default="lora_nsp",
-                        choices=["lora_sgp", "lora_nsp"],
-                        help="Type of LoRA adaptation.")
+                        choices=["lora_sgp", "lora_nsp", "lora_vanilla"],
+                        help="Type of LoRA adaptation. lora_nsp=hard NSP, lora_sgp=soft SGP, lora_vanilla=no projection")
     parser.add_argument("--nsp_eps", type=float, default=0.05,
                         help="Epsilon parameter for NSP.")
     parser.add_argument("--nsp_weight", type=float, default=0.02,
@@ -226,6 +226,7 @@ def main(args):
         )
         from src.utils.feature_extractor import extract_features
         features, labels = extract_features(model, tr_loader, args.device)
+        # keepdim-True 保持范数的维度，以便于后续的广播机制
         features = features / features.norm(dim=-1, keepdim=True)
         all_features.append(features)
         all_labels.append(labels + feat_label_offset)
@@ -245,9 +246,28 @@ def main(args):
         temperature=1.0
     )
 
+    # [修改部分开始] -----------------------------------------------------------
+    # 1. 记录 ID 类别的数量（用于后续集成公式中的切片）
     num_id_classes = len(all_class_names)
-    zeroshot_classifier = get_zeroshot_classifier(model, processor,
-                                                  all_class_names, args.device)
+    
+    # 2. 收集 OOD 类别名称（补全 CLIP 的知识库，否则 OOD 准确率永远是 0）
+    logging.info("\n=== Preparing Global Class Names (ID + OOD) ===")
+    global_class_names = list(all_class_names)
+    for d_name in args.ood_datasets:
+        # 如果这个 OOD 数据集不在 ID 列表里，说明它是全新的“陌生类别”
+        if d_name not in args.id_datasets:
+            _, _, _, c_names = get_xtail_trainloader(
+                root=args.root, dataset_name=d_name,
+                transform_train=None, transform_test=None,
+                num_shots=1, batch_size=1
+            )
+            global_class_names.extend(c_names)
+    
+    # 3. 使用全局名单构建零样本分类器（包含所有 ID 和 OOD 选项）
+    logging.info(f"Building Global Zero-shot Classifier with {len(global_class_names)} classes...")
+    zeroshot_classifier = get_zeroshot_classifier(model, processor, 
+                                                  global_class_names, args.device)
+    # [修改部分结束] -----------------------------------------------------------
 
     # ========== 4. 评估 ID 数据集 ==========
     logging.info("\n=== Evaluating ID Datasets ===")
@@ -352,22 +372,36 @@ def main(args):
     print(f"{'OOD平均':<12s} | {ood_zs_avg:8.1f}% | {ood_rgda_avg:10.1f}% | {ood_ens_avg:12.1f}%")
     print("-" * 110)
 
-    # ========== 7. Alpha 敏感性分析（批处理，如 debug_classifier_router.py）==========
+    # ========== 7. Alpha 敏感性分析 ==========
     if args.alpha_sensitivity:
         print("\n" + "=" * 110)
-        print("[Alpha 敏感性分析] 所有 ID 数据集的 feature 拼在一起统一扫描")
+        print("[Alpha 敏感性分析] 所有 ID/OOD 数据集统一扫描")
         print("=" * 110)
 
+        # [新增] 动态生成一个包含所有数据集真实标签偏移量的字典
+        global_offset_map = {}
+        current_global_offset = 0
+        
+        # 遍历所有数据集 (ID 和 OOD)，如果没存过，就把它当前的 offset 存下来
+        for d_name in args.id_datasets + args.ood_datasets:
+            if d_name not in global_offset_map:
+                global_offset_map[d_name] = current_global_offset
+                _, _, _, c_names = get_xtail_trainloader(root=args.root, dataset_name=d_name, 
+                                                         transform_train=None, transform_test=None,
+                                                         num_shots=1, batch_size=1)
+                current_global_offset += len(c_names)
+
+        # 扫描 ID 数据集 (传入 offset_map)
         id_result = batch_evaluate_datasets(
             args.id_datasets, model, processor, zeroshot_classifier,
             lr_rgda_classifier, num_id_classes, args=args,
-            alpha_sensitivity=True, n_alpha_samples=21
+            alpha_sensitivity=True, n_alpha_samples=21,
+            offset_map=global_offset_map  # <--- [传参！解决 OOD 为 0 的法宝]
         )
 
         alphas = [s[0] for s in id_result["sensitivity"]]
         accs = [s[1] for s in id_result["sensitivity"]]
 
-        # 找最佳 alpha
         best_idx = max(range(len(accs)), key=lambda i: accs[i])
         best_alpha, best_acc = alphas[best_idx], accs[best_idx]
 
@@ -377,14 +411,15 @@ def main(args):
             marker = " ← best" if a == best_alpha else ""
             print(f"{a:10.2f} | {acc:18.2f}%{marker}")
         print("-" * 40)
-        print(f"最佳 Alpha: {best_alpha:.2f}, 最高准确率: {best_acc:.2f}%")
+        print(f"最佳 Alpha (ID): {best_alpha:.2f}, 最高准确率: {best_acc:.2f}%")
 
-        # 同时也拼 OOD 做敏感性分析
+        # 扫描 OOD 数据集 (传入 offset_map)
         if args.ood_datasets:
             ood_result = batch_evaluate_datasets(
                 args.ood_datasets, model, processor, zeroshot_classifier,
                 lr_rgda_classifier, num_id_classes, args=args,
-                alpha_sensitivity=True, n_alpha_samples=21
+                alpha_sensitivity=True, n_alpha_samples=21,
+                offset_map=global_offset_map  # <--- [传参！]
             )
             ood_accs = [s[1] for s in ood_result["sensitivity"]]
             best_ood_idx = max(range(len(ood_accs)), key=lambda i: ood_accs[i])
@@ -394,6 +429,7 @@ def main(args):
                 marker = " ← best" if a == alphas[best_ood_idx] else ""
                 print(f"{a:10.2f} | {acc:18.2f}%{marker}")
             print("-" * 40)
+
 
     # ========== 8. 保存结果 JSON ==========
     save_results = {
